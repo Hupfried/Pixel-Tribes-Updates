@@ -1,0 +1,68 @@
+name: Build and verify macOS installer
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable version of the draft release (vX.Y.Z)
+        required: true
+      sha256:
+        description: Expected SHA-256 of Pixel-Tribes-macOS.zip
+        required: true
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      EXPECTED: ${{ inputs.sha256 }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the approved app from the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" -p Pixel-Tribes-macOS.zip
+          echo "$EXPECTED  Pixel-Tribes-macOS.zip" | shasum -a 256 -c -
+      - name: Check both architectures and package for Applications
+        run: |
+          set -euo pipefail
+          app="Pixel Tribes.app"
+          bin="$app/Contents/MacOS/Pixel Tribes"
+          ditto -x -k Pixel-Tribes-macOS.zip source
+          test -x "source/$bin"
+          lipo "source/$bin" -verify_arch x86_64 arm64
+          test "$(plutil -extract CFBundleShortVersionString raw "source/$app/Contents/Info.plist")" = "${TAG#v}"
+          codesign --verify --deep --strict --verbose=2 "source/$app"
+          mkdir payload
+          ditto "source/$app" "payload/$app"
+          pkgbuild --analyze --root payload components.plist
+          plutil -replace 0.BundleIsRelocatable -bool NO components.plist
+          pkgbuild --root payload --component-plist components.plist --install-location /Applications \
+            --identifier games.pixeltribes.desktop.installer --version "${TAG#v}" Pixel-Tribes-macOS.pkg
+          pkgutil --expand-full Pixel-Tribes-macOS.pkg check
+          cmp "source/$bin" "check/Payload/$bin"
+          cmp "source/$app/Contents/Resources/Pixel Tribes.pck" "check/Payload/$app/Contents/Resources/Pixel Tribes.pck"
+          codesign --verify --deep --strict --verbose=2 "check/Payload/$app"
+      - name: Launch the installed payload on macOS (headless)
+        run: |
+          set -euo pipefail
+          uname -m
+          "check/Payload/Pixel Tribes.app/Contents/MacOS/Pixel Tribes" --headless --quit-after 20 2>&1 | tee startup.log
+          grep -q 'Godot Engine' startup.log
+          ! grep -E 'SCRIPT ERROR|^ERROR:' startup.log
+      - name: Attach installer to draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          shasum -a 256 Pixel-Tribes-macOS.pkg
+          gh release upload "$TAG" Pixel-Tribes-macOS.pkg

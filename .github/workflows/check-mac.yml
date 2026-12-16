@@ -1,0 +1,42 @@
+name: Test published macOS package
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable version to test (vX.Y.Z)
+        required: true
+      sha256:
+        description: Approved SHA-256 of Pixel-Tribes-macOS.pkg
+        required: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+      EXPECTED: ${{ inputs.sha256 }}
+    steps:
+      - name: Fetch and verify the installer
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          pkg=Pixel-Tribes-macOS.pkg
+          curl --fail --location --retry 3 --proto '=https' -o "$pkg" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$pkg"
+          echo "$EXPECTED  $pkg" | shasum -a 256 -c -
+          pkgutil --expand-full "$pkg" extracted
+      - name: Check both architectures and launch the app from the extracted payload
+        run: |
+          set -euo pipefail
+          app="extracted/Payload/Pixel Tribes.app"
+          bin="$app/Contents/MacOS/Pixel Tribes"
+          test -x "$bin"
+          lipo "$bin" -verify_arch x86_64 arm64
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${TAG#v}"
+          uname -m
+          "$bin" --headless --quit-after 20 2>&1 | tee startup.log
+          grep -q 'Godot Engine' startup.log
+          if grep -E 'SCRIPT ERROR|^ERROR:' startup.log; then exit 1; fi
